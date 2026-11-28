@@ -667,6 +667,7 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
     check_device_access,
     cdrom_open,
     cdrom_close,
+    cdrom_read,
     cdrom_ioctl,
     dismount,
     detect_serial_ports,
@@ -882,63 +883,46 @@ static NTSTATUS wow64_check_device_access(void *args)
     return check_device_access(ULongToPtr(params32->unix_device));
 }
 
-static NTSTATUS wow64_cdrom_open(void *args)
+static NTSTATUS wow64_cdrom_open( void *args )
 {
-    struct
-    {
-        PTR32 unix_device;
-        PTR32 cdrom;
-    } *params32 = args;
-    struct cdrom_open_params params =
-    {
-        ULongToPtr(params32->unix_device),
-    };
-    NTSTATUS status = cdrom_open(&params);
-    if (!status)
-    {
-        PTR32 *cdrom32 = ULongToPtr(params32->cdrom);
-        *cdrom32 = (UINT_PTR)params.cdrom;
-    }
+    struct { PTR32 unix_device, handle; } *params32 = args;
+    struct cdrom_open_params params = { ULongToPtr(params32->unix_device), ULongToPtr(params32->handle) };
+    return cdrom_open( &params );
+}
+
+static NTSTATUS wow64_cdrom_read( void *args )
+{
+    struct { PTR32 handle, output; UINT64 offset; unsigned int size, ret_size; } *params32 = args;
+    struct cdrom_read_params params = { ULongToPtr(params32->handle), ULongToPtr(params32->output),
+                                        params32->offset, params32->size };
+    NTSTATUS status = cdrom_read( &params );
+    params32->ret_size = params.ret_size;
     return status;
 }
 
-static NTSTATUS wow64_cdrom_close(void *args)
+static NTSTATUS wow64_cdrom_ioctl( void *args )
 {
     struct
     {
-        PTR32 cdrom;
-    } *params32 = args;
-    return cdrom_close(ULongToPtr(params32->cdrom));
-}
-
-static NTSTATUS wow64_cdrom_ioctl(void *args)
-{
-    struct
-    {
-        PTR32 cdrom;
+        PTR32 handle;
         unsigned int code;
-        PTR32 input;
-        PTR32 output;
-        unsigned int input_size;
-        unsigned int output_size;
-        PTR32 ret_size;
+        PTR32 input, output;
+        unsigned int input_size, output_size, ret_size;
+        int wow64;
     } *params32 = args;
-    struct cdrom_ioctl_params params =
-    {
-        ULongToPtr(params32->cdrom),
-        params32->code,
-        ULongToPtr(params32->input),
-        ULongToPtr(params32->output),
-        params32->input_size,
-        params32->output_size,
-    };
-    NTSTATUS status = cdrom_ioctl(&params);
-    if (params32->ret_size)
-    {
-        unsigned int *ret_size32 = ULongToPtr(params32->ret_size);
-        *ret_size32 = params.ret_size;
-    }
+    struct cdrom_ioctl_params params = { ULongToPtr(params32->handle), params32->code,
+                                         ULongToPtr(params32->input), ULongToPtr(params32->output),
+                                         params32->input_size, params32->output_size, 0, TRUE };
+    NTSTATUS status = cdrom_ioctl( &params );
+    params32->ret_size = params.ret_size;
     return status;
+}
+
+static NTSTATUS wow64_dismount( void *args )
+{
+    struct { PTR32 unix_device, unix_mount; } *params32 = args;
+    struct dismount_params params = { ULongToPtr(params32->unix_device), ULongToPtr(params32->unix_mount) };
+    return dismount( &params );
 }
 
 static NTSTATUS wow64_detect_serial_ports(void *args)
@@ -1092,8 +1076,10 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
     wow64_match_unixdev,
     wow64_check_device_access,
     wow64_cdrom_open,
-    wow64_cdrom_close,
+    cdrom_close,
+    wow64_cdrom_read,
     wow64_cdrom_ioctl,
+    wow64_dismount,
     wow64_detect_serial_ports,
     wow64_detect_parallel_ports,
     wow64_set_shell_folder,

@@ -155,23 +155,6 @@ typedef struct _SCSI_PASS_THROUGH32
     UCHAR Cdb[16];
 } SCSI_PASS_THROUGH32;
 
-typedef struct _SCSI_PASS_THROUGH_DIRECT32
-{
-    USHORT Length;
-    UCHAR ScsiStatus;
-    UCHAR PathId;
-    UCHAR TargetId;
-    UCHAR Lun;
-    UCHAR CdbLength;
-    UCHAR SenseInfoLength;
-    UCHAR DataIn;
-    ULONG DataTransferLength;
-    ULONG TimeOutValue;
-    ULONG DataBuffer;
-    ULONG SenseInfoOffset;
-    UCHAR Cdb[16];
-} SCSI_PASS_THROUGH_DIRECT32;
-
 struct cdrom
 {
     int fd;
@@ -186,22 +169,26 @@ NTSTATUS cdrom_open( void *args )
     struct cdrom_open_params *params = args;
     struct cdrom *cdrom;
 
-    if (!(cdrom = malloc( sizeof( *cdrom ))))
+    if (!(cdrom = calloc( 1, sizeof(*cdrom) )))
         return STATUS_NO_MEMORY;
 
-    if ((cdrom->fd = open( params->unix_device, O_RDONLY )) < 0)
+    /* O_NONBLOCK does not provide non-blocking behaviour on I/O, nor do we
+     * want it; instead it allows opening a device with no medium */
+    if ((cdrom->fd = open( params->unix_device, O_RDONLY | O_NONBLOCK )) < 0)
     {
-        WARN( "failed to open %s: %s\n", params->unix_device, strerror(errno) );
-        return errno_to_status( errno );
+        int err = errno;
+        WARN( "failed to open %s: %s\n", params->unix_device, strerror(err) );
+        free( cdrom );
+        return errno_to_status( err );
     }
 
-    params->cdrom = cdrom;
+    *params->handle = (UINT_PTR)cdrom;
     return STATUS_SUCCESS;
 }
 
 NTSTATUS cdrom_close( void *args )
 {
-    struct cdrom *cdrom = args;
+    struct cdrom *cdrom = (struct cdrom *)(UINT_PTR)*(const UINT64 *)args;
 
     close( cdrom->fd );
     free( cdrom );
@@ -1791,7 +1778,8 @@ static NTSTATUS dvd_read_structure( struct cdrom *cdrom, const DVD_READ_STRUCTUR
 #endif
 }
 
-static NTSTATUS scsi_pass_through( struct cdrom *cdrom, const SCSI_PASS_THROUGH *in_pkt, SCSI_PASS_THROUGH *out_pkt )
+static NTSTATUS scsi_pass_through( struct cdrom *cdrom, const SCSI_PASS_THROUGH *in_pkt,
+                                   SCSI_PASS_THROUGH *out_pkt, unsigned int *ret_size )
 {
 #ifdef HAVE_SG_IO_HDR_T_INTERFACE_ID
     sg_io_hdr_t cmd;
@@ -1919,11 +1907,13 @@ static NTSTATUS scsi_pass_through( struct cdrom *cdrom, const SCSI_PASS_THROUGH 
     out_pkt->DataBufferOffset = in_pkt->DataBufferOffset;
     out_pkt->SenseInfoOffset = in_pkt->SenseInfoOffset;
     memmove( out_pkt->Cdb, in_pkt->Cdb, sizeof(in_pkt->Cdb) );
+    *ret_size = max( out_pkt->SenseInfoOffset + out_pkt->SenseInfoLength,
+                     out_pkt->DataBufferOffset + out_pkt->DataTransferLength );
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS scsi_pass_through_32( struct cdrom *cdrom, const SCSI_PASS_THROUGH32 *in_pkt32,
-                                      SCSI_PASS_THROUGH32 *out_pkt32 )
+                                      SCSI_PASS_THROUGH32 *out_pkt32, unsigned int *ret_size )
 {
     SCSI_PASS_THROUGH *pkt;
     NTSTATUS status;
@@ -1974,7 +1964,7 @@ static NTSTATUS scsi_pass_through_32( struct cdrom *cdrom, const SCSI_PASS_THROU
                 (const char *)in_pkt32 + in_pkt32->DataBufferOffset,
                 in_pkt32->DataTransferLength );
 
-    if ((status = scsi_pass_through( cdrom, pkt, pkt )))
+    if ((status = scsi_pass_through( cdrom, pkt, pkt, ret_size )))
         goto done;
 
     out_pkt32->Length = sizeof(SCSI_PASS_THROUGH32);
@@ -1995,199 +1985,8 @@ static NTSTATUS scsi_pass_through_32( struct cdrom *cdrom, const SCSI_PASS_THROU
     if (pkt->DataIn == SCSI_IOCTL_DATA_IN)
         memcpy( (char *)out_pkt32 + out_pkt32->DataBufferOffset,
                 (const char *)pkt + pkt->DataBufferOffset, pkt->DataTransferLength );
-
-done:
-    free( pkt );
-    return status;
-}
-
-static NTSTATUS scsi_pass_through_direct( struct cdrom *cdrom, const SCSI_PASS_THROUGH_DIRECT *in_pkt,
-                                          SCSI_PASS_THROUGH_DIRECT *out_pkt )
-{
-#ifdef HAVE_SG_IO_HDR_T_INTERFACE_ID
-    sg_io_hdr_t cmd;
-#elif defined __APPLE__
-    dk_scsi_command_t cmd;
-    int ret;
-#endif
-
-    if (in_pkt->Length < sizeof(SCSI_PASS_THROUGH_DIRECT))
-        return STATUS_BUFFER_TOO_SMALL;
-
-    if (in_pkt->CdbLength > 16)
-        return STATUS_INVALID_PARAMETER;
-
-#ifdef SENSEBUFLEN
-    if (in_pkt->SenseInfoLength > SENSEBUFLEN)
-        return STATUS_INVALID_PARAMETER;
-#endif
-
-    if (in_pkt->DataTransferLength > 0 && !in_pkt->DataBuffer)
-        return STATUS_INVALID_PARAMETER;
-
-#ifdef HAVE_SG_IO_HDR_T_INTERFACE_ID
-    memset( &cmd, 0, sizeof(cmd) );
-
-    cmd.interface_id = 'S';
-    cmd.cmd_len      = in_pkt->CdbLength;
-    cmd.mx_sb_len    = in_pkt->SenseInfoLength;
-    cmd.dxfer_len    = in_pkt->DataTransferLength;
-    cmd.dxferp       = in_pkt->DataBuffer;
-    cmd.cmdp         = (unsigned char *)in_pkt->Cdb;
-    cmd.sbp          = (unsigned char *)out_pkt + in_pkt->SenseInfoOffset;
-    cmd.timeout      = in_pkt->TimeOutValue * 1000;
-
-    switch (in_pkt->DataIn)
-    {
-    case SCSI_IOCTL_DATA_IN:
-        cmd.dxfer_direction = SG_DXFER_FROM_DEV;
-        break;
-    case SCSI_IOCTL_DATA_OUT:
-        cmd.dxfer_direction = SG_DXFER_TO_DEV;
-        break;
-    case SCSI_IOCTL_DATA_UNSPECIFIED:
-        cmd.dxfer_direction = SG_DXFER_NONE;
-        break;
-    default:
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    if (ioctl( cdrom->fd, SG_IO, &cmd ))
-        return errno_to_status( errno );
-
-    out_pkt->ScsiStatus         = cmd.status;
-    out_pkt->DataTransferLength = in_pkt->DataTransferLength - cmd.resid;
-    out_pkt->SenseInfoLength    = cmd.sb_len_wr;
-#elif defined(__APPLE__)
-    memset( &cmd, 0, sizeof(cmd) );
-    memcpy( cmd.cdb, in_pkt->Cdb, in_pkt->CdbLength );
-
-    cmd.cdbSize = in_pkt->CdbLength;
-    cmd.buffer = in_pkt->DataBuffer;
-    cmd.bufferSize = in_pkt->DataTransferLength;
-    cmd.sense = (char *)out_pkt + in_pkt->SenseInfoOffset;
-    cmd.senseLen = in_pkt->SenseInfoLength;
-    cmd.timeout = in_pkt->TimeOutValue * 1000; /* in milliseconds */
-
-    switch (in_pkt->DataIn)
-    {
-    case SCSI_IOCTL_DATA_OUT:
-        cmd.direction = kSCSIDataTransfer_FromInitiatorToTarget;
-        break;
-    case SCSI_IOCTL_DATA_IN:
-        cmd.direction = kSCSIDataTransfer_FromTargetToInitiator;
-        break;
-    case SCSI_IOCTL_DATA_UNSPECIFIED:
-        cmd.direction = kSCSIDataTransfer_NoDataTransfer;
-        break;
-    default:
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    ret = ioctl( cdrom->fd, DKIOCSCSICOMMAND, &cmd );
-
-    if (cmd.response == kSCSIServiceResponse_SERVICE_DELIVERY_OR_TARGET_FAILURE)
-    {
-        switch (cmd.status)
-        {
-        case kSCSITaskStatus_TaskTimeoutOccurred:
-            return STATUS_TIMEOUT;
-        case kSCSITaskStatus_ProtocolTimeoutOccurred:
-            return STATUS_IO_TIMEOUT;
-        case kSCSITaskStatus_DeviceNotResponding:
-            return STATUS_DEVICE_BUSY;
-        case kSCSITaskStatus_DeviceNotPresent:
-            return STATUS_NO_SUCH_DEVICE;
-        case kSCSITaskStatus_DeliveryFailure:
-            return STATUS_DEVICE_PROTOCOL_ERROR;
-        case kSCSITaskStatus_No_Status:
-        default:
-            return STATUS_UNSUCCESSFUL;
-        }
-    }
-
-    if (ret)
-        return errno_to_status( errno );
-
-    if (cmd.status != kSCSITaskStatus_No_Status)
-        out_pkt->ScsiStatus = cmd.status;
-
-    /* FIXME: Update DataTransferLength and SenseInfoLength */
-#else
-    FIXME( "not implemented for this platform\n" );
-    return STATUS_NOT_SUPPORTED;
-#endif
-    out_pkt->Length = sizeof(*out_pkt);
-    out_pkt->CdbLength = in_pkt->CdbLength;
-    out_pkt->DataIn = in_pkt->DataIn;
-    out_pkt->TimeOutValue = in_pkt->TimeOutValue;
-    out_pkt->DataBuffer = in_pkt->DataBuffer;
-    out_pkt->SenseInfoOffset = in_pkt->SenseInfoOffset;
-    memmove( out_pkt->Cdb, in_pkt->Cdb, sizeof(in_pkt->Cdb) );
-
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS scsi_pass_through_direct_32( struct cdrom *cdrom, const SCSI_PASS_THROUGH_DIRECT32 *in_pkt32,
-                                             SCSI_PASS_THROUGH_DIRECT32 *out_pkt32 )
-{
-    SCSI_PASS_THROUGH_DIRECT *pkt;
-    NTSTATUS status;
-    ULONG_PTR ptr;
-
-    if (in_pkt32->Length < sizeof(SCSI_PASS_THROUGH_DIRECT32))
-        return STATUS_BUFFER_TOO_SMALL;
-
-    if (in_pkt32->CdbLength > 16)
-        return STATUS_INVALID_PARAMETER;
-
-#ifdef SENSEBUFLEN
-    if (in_pkt32->SenseInfoLength > SENSEBUFLEN)
-        return STATUS_INVALID_PARAMETER;
-#endif
-
-    if (in_pkt32->SenseInfoLength > 0)
-    {
-        if (in_pkt32->SenseInfoOffset < sizeof(SCSI_PASS_THROUGH_DIRECT32))
-            return STATUS_INVALID_PARAMETER;
-        ptr = (ULONG_PTR)in_pkt32 + in_pkt32->SenseInfoOffset;
-        if (ptr < (ULONG_PTR)in_pkt32)
-            return STATUS_INVALID_PARAMETER;
-        if ((ptr + in_pkt32->SenseInfoLength) < ptr)
-            return STATUS_INVALID_PARAMETER;
-    }
-
-    if (!(pkt = calloc( 1, sizeof(SCSI_PASS_THROUGH_DIRECT) + in_pkt32->SenseInfoLength )))
-        return STATUS_NO_MEMORY;
-
-    pkt->Length = sizeof(SCSI_PASS_THROUGH_DIRECT);
-    pkt->CdbLength = in_pkt32->CdbLength;
-    pkt->SenseInfoLength = in_pkt32->SenseInfoLength;
-    pkt->DataIn = in_pkt32->DataIn;
-    pkt->DataTransferLength = in_pkt32->DataTransferLength;
-    pkt->TimeOutValue = in_pkt32->TimeOutValue;
-    pkt->DataBuffer = ULongToPtr(in_pkt32->DataBuffer);
-    pkt->SenseInfoOffset = sizeof(SCSI_PASS_THROUGH_DIRECT);
-    memcpy( pkt->Cdb, in_pkt32->Cdb, sizeof(pkt->Cdb) );
-
-    if ((status = scsi_pass_through_direct( cdrom, pkt, pkt )))
-        goto done;
-
-    out_pkt32->Length = sizeof(SCSI_PASS_THROUGH_DIRECT32);
-    out_pkt32->ScsiStatus = pkt->ScsiStatus;
-    out_pkt32->PathId = pkt->PathId;
-    out_pkt32->TargetId = pkt->TargetId;
-    out_pkt32->Lun = pkt->Lun;
-    out_pkt32->CdbLength = pkt->CdbLength;
-    out_pkt32->SenseInfoLength = pkt->SenseInfoLength;
-    out_pkt32->DataIn = pkt->DataIn;
-    out_pkt32->DataTransferLength = pkt->DataTransferLength;
-    out_pkt32->TimeOutValue = pkt->TimeOutValue;
-    out_pkt32->DataBuffer = in_pkt32->DataBuffer;
-    out_pkt32->SenseInfoOffset = in_pkt32->SenseInfoOffset;
-    memcpy( out_pkt32->Cdb, pkt->Cdb, sizeof(out_pkt32->Cdb) );
-    memcpy( (char *)out_pkt32 + out_pkt32->SenseInfoOffset,
-            (const char *)pkt + pkt->SenseInfoOffset, pkt->SenseInfoLength );
+    *ret_size = max( out_pkt32->SenseInfoOffset + out_pkt32->SenseInfoLength,
+                     out_pkt32->DataBufferOffset + out_pkt32->DataTransferLength );
 
 done:
     free( pkt );
@@ -2414,6 +2213,7 @@ static NTSTATUS get_media_types_ex( struct cdrom *cdrom, GET_MEDIA_TYPES *types 
 NTSTATUS cdrom_ioctl( void *args )
 {
     struct cdrom_ioctl_params *params = args;
+    struct cdrom *cdrom = (struct cdrom *)(UINT_PTR)*params->handle;
     unsigned int code = params->code;
 
     TRACE( "ioctl %#x\n", code );
@@ -2426,26 +2226,26 @@ NTSTATUS cdrom_ioctl( void *args )
             if (params->output_size < sizeof(CDROM_DISK_DATA))
                 return STATUS_BUFFER_TOO_SMALL;
             params->ret_size = sizeof(CDROM_DISK_DATA);
-            return disk_type( params->cdrom, params->output );
+            return disk_type( cdrom, params->output );
 
         case IOCTL_STORAGE_EJECT_MEDIA:
-            return eject_media( params->cdrom );
+            return eject_media( cdrom );
 
         case IOCTL_CDROM_GET_DRIVE_GEOMETRY:
             if (params->output_size < sizeof(DISK_GEOMETRY))
                 return STATUS_BUFFER_TOO_SMALL;
             params->ret_size = sizeof(DISK_GEOMETRY);
-            return get_drive_geometry( params->cdrom, params->output );
+            return get_drive_geometry( cdrom, params->output );
 
         case IOCTL_CDROM_GET_VOLUME:
             if (params->output_size < sizeof(VOLUME_CONTROL))
                 return STATUS_BUFFER_TOO_SMALL;
             params->ret_size = sizeof(VOLUME_CONTROL);
-            return get_volume( params->cdrom, params->output );
+            return get_volume( cdrom, params->output );
 
         case IOCTL_CDROM_LOAD_MEDIA:
         case IOCTL_STORAGE_LOAD_MEDIA:
-            return load_media( params->cdrom );
+            return load_media( cdrom );
 
         case IOCTL_CDROM_MEDIA_REMOVAL:
         case IOCTL_DISK_MEDIA_REMOVAL:
@@ -2456,67 +2256,67 @@ NTSTATUS cdrom_ioctl( void *args )
              * requests from other file objects. We don't handle that yet. */
             if (params->input_size < sizeof(PREVENT_MEDIA_REMOVAL))
                 return STATUS_INFO_LENGTH_MISMATCH;
-            return media_removal( params->cdrom, params->input );
+            return media_removal( cdrom, params->input );
 
         case IOCTL_CDROM_PAUSE_AUDIO:
-            return pause_audio( params->cdrom );
+            return pause_audio( cdrom );
 
         case IOCTL_CDROM_PLAY_AUDIO_MSF:
             if (params->input_size < sizeof(CDROM_PLAY_AUDIO_MSF))
                 return STATUS_INFO_LENGTH_MISMATCH;
-            return play_audio_msf( params->cdrom, params->input );
+            return play_audio_msf( cdrom, params->input );
 
         case IOCTL_CDROM_RAW_READ:
             if (params->input_size < sizeof(RAW_READ_INFO))
                 return STATUS_BUFFER_TOO_SMALL;
-            return raw_read( params->cdrom, params->input, params->output_size, params->output, &params->ret_size );
+            return raw_read( cdrom, params->input, params->output_size, params->output, &params->ret_size );
 
         case IOCTL_CDROM_READ_Q_CHANNEL:
             if (params->input_size < sizeof(CDROM_SUB_Q_DATA_FORMAT))
                 return STATUS_INFO_LENGTH_MISMATCH;
-            return read_q_channel( params->cdrom, params->input, params->output_size, params->output, &params->ret_size );
+            return read_q_channel( cdrom, params->input, params->output_size, params->output, &params->ret_size );
 
         case IOCTL_CDROM_READ_TOC:
             if (params->output_size < sizeof(CDROM_TOC))
                 return STATUS_BUFFER_TOO_SMALL;
             params->ret_size = sizeof(CDROM_TOC);
-            return read_toc( params->cdrom, params->output );
+            return read_toc( cdrom, params->output );
 
         case IOCTL_STORAGE_RESET_DEVICE:
-            return reset_device( params->cdrom );
+            return reset_device( cdrom );
 
         case IOCTL_CDROM_RESUME_AUDIO:
-            return resume_audio( params->cdrom );
+            return resume_audio( cdrom );
 
         case IOCTL_CDROM_SEEK_AUDIO_MSF:
             if (params->input_size < sizeof(CDROM_SEEK_AUDIO_MSF))
                 return STATUS_INFO_LENGTH_MISMATCH;
-            return seek_audio_msf( params->cdrom, params->input );
+            return seek_audio_msf( cdrom, params->input );
 
         case IOCTL_CDROM_SET_VOLUME:
             if (params->input_size < sizeof(VOLUME_CONTROL))
                 return STATUS_INFO_LENGTH_MISMATCH;
-            return set_volume( params->cdrom, params->input );
+            return set_volume( cdrom, params->input );
 
         case IOCTL_CDROM_STOP_AUDIO:
-            return stop_audio( params->cdrom );
+            return stop_audio( cdrom );
 
         case IOCTL_CDROM_CHECK_VERIFY:
         case IOCTL_DISK_CHECK_VERIFY:
         case IOCTL_STORAGE_CHECK_VERIFY:
         case IOCTL_STORAGE_CHECK_VERIFY2:
-            return check_verify( params->cdrom );
+            return check_verify( cdrom );
 
         case IOCTL_DVD_END_SESSION:
             if (params->input_size < sizeof(DVD_SESSION_ID))
                 return STATUS_INVALID_PARAMETER;
-            return dvd_end_session( params->cdrom, params->input );
+            return dvd_end_session( cdrom, params->input );
 
         case IOCTL_DVD_GET_REGION:
             if (params->output_size < sizeof(DVD_REGION))
                 return STATUS_BUFFER_TOO_SMALL;
             params->ret_size = sizeof(DVD_REGION);
-            return dvd_get_region( params->cdrom, params->output );
+            return dvd_get_region( cdrom, params->output );
 
         case IOCTL_DVD_READ_KEY:
             if (params->input_size < sizeof(DVD_COPY_PROTECT_KEY))
@@ -2524,39 +2324,39 @@ NTSTATUS cdrom_ioctl( void *args )
             if (params->output_size < sizeof(DVD_COPY_PROTECT_KEY))
                 return STATUS_BUFFER_TOO_SMALL;
             params->ret_size = sizeof(DVD_COPY_PROTECT_KEY);
-            return dvd_read_key( params->cdrom, params->input, params->output );
+            return dvd_read_key( cdrom, params->input, params->output );
 
         case IOCTL_DVD_READ_STRUCTURE:
             if (params->input_size < sizeof(DVD_READ_STRUCTURE))
                 return STATUS_INVALID_PARAMETER;
-            return dvd_read_structure( params->cdrom, params->input, params->output_size,
+            return dvd_read_structure( cdrom, params->input, params->output_size,
                                        params->output, &params->ret_size );
 
         case IOCTL_DVD_SEND_KEY:
             if (params->input_size < sizeof(DVD_COPY_PROTECT_KEY))
                 return STATUS_INVALID_PARAMETER;
-            return dvd_send_key( params->cdrom, params->input );
+            return dvd_send_key( cdrom, params->input );
 
         case IOCTL_DVD_START_SESSION:
             if (params->output_size < sizeof(DVD_SESSION_ID))
                 return STATUS_BUFFER_TOO_SMALL;
             params->ret_size = sizeof(DVD_SESSION_ID);
-            return dvd_start_session( params->cdrom, params->output );
+            return dvd_start_session( cdrom, params->output );
 
         case IOCTL_SCSI_GET_ADDRESS:
             if (params->output_size < sizeof(SCSI_ADDRESS))
                 return STATUS_BUFFER_TOO_SMALL;
             params->ret_size = sizeof(SCSI_ADDRESS);
-            return scsi_get_address( params->cdrom, params->output );
+            return scsi_get_address( cdrom, params->output );
 
         case IOCTL_SCSI_GET_CAPABILITIES:
             if (params->output_size < sizeof(IO_SCSI_CAPABILITIES))
                 return STATUS_BUFFER_TOO_SMALL;
             params->ret_size = sizeof(IO_SCSI_CAPABILITIES);
-            return scsi_get_capabilities( params->cdrom, params->output );
+            return scsi_get_capabilities( cdrom, params->output );
 
         case IOCTL_SCSI_GET_INQUIRY_DATA:
-            return scsi_get_inquiry_data( params->cdrom, params->output_size,
+            return scsi_get_inquiry_data( cdrom, params->output_size,
                                           params->output, &params->ret_size );
 
         case IOCTL_SCSI_PASS_THROUGH:
@@ -2566,8 +2366,7 @@ NTSTATUS cdrom_ioctl( void *args )
                     return STATUS_INVALID_PARAMETER;
                 if (params->output_size < sizeof(SCSI_PASS_THROUGH32))
                     return STATUS_BUFFER_TOO_SMALL;
-                params->ret_size = sizeof(SCSI_PASS_THROUGH32);
-                return scsi_pass_through_32( params->cdrom, params->input, params->output );
+                return scsi_pass_through_32( cdrom, params->input, params->output, &params->ret_size );
             }
             else
             {
@@ -2575,39 +2374,36 @@ NTSTATUS cdrom_ioctl( void *args )
                     return STATUS_INVALID_PARAMETER;
                 if (params->output_size < sizeof(SCSI_PASS_THROUGH))
                     return STATUS_BUFFER_TOO_SMALL;
-                params->ret_size = sizeof(SCSI_PASS_THROUGH);
-                return scsi_pass_through( params->cdrom, params->input, params->output );
-            }
-
-        case IOCTL_SCSI_PASS_THROUGH_DIRECT:
-            if (params->wow64)
-            {
-                if (params->input_size < sizeof(SCSI_PASS_THROUGH_DIRECT32))
-                    return STATUS_INVALID_PARAMETER;
-                if (params->output_size < sizeof(SCSI_PASS_THROUGH_DIRECT32))
-                    return STATUS_BUFFER_TOO_SMALL;
-                params->ret_size = sizeof(SCSI_PASS_THROUGH_DIRECT32);
-                return scsi_pass_through_direct_32( params->cdrom, params->input, params->output );
-            }
-            else
-            {
-                if (params->input_size < sizeof(SCSI_PASS_THROUGH_DIRECT))
-                    return STATUS_INVALID_PARAMETER;
-                if (params->output_size < sizeof(SCSI_PASS_THROUGH_DIRECT))
-                    return STATUS_BUFFER_TOO_SMALL;
-                params->ret_size = sizeof(SCSI_PASS_THROUGH_DIRECT);
-                return scsi_pass_through_direct( params->cdrom, params->input, params->output );
+                return scsi_pass_through( cdrom, params->input, params->output, &params->ret_size );
             }
 
         case IOCTL_STORAGE_GET_MEDIA_TYPES_EX:
             if (params->output_size < sizeof(GET_MEDIA_TYPES))
                 return STATUS_BUFFER_TOO_SMALL;
             params->ret_size = sizeof(GET_MEDIA_TYPES);
-            return get_media_types_ex( params->cdrom, params->output );
+            return get_media_types_ex( cdrom, params->output );
 
         default:
             FIXME("Unsupported ioctl %#x (device=%#x access=%#x func=%#x method=%#x)\n",
                   code, code >> 16, (code >> 14) & 3, (code >> 2) & 0xfff, code & 3);
             return STATUS_NOT_SUPPORTED;
     }
+}
+
+NTSTATUS cdrom_read( void *args )
+{
+    struct cdrom_read_params *params = args;
+    struct cdrom *cdrom = (struct cdrom *)(UINT_PTR)*params->handle;
+    ssize_t ret;
+
+    TRACE( "read %u bytes at %zu\n", params->size, (size_t)params->offset );
+
+    while ((ret = pread( cdrom->fd, params->output, params->size, params->offset )) < 0)
+    {
+        if (errno != EINTR)
+            return errno_to_status( errno );
+    }
+    if (params->size && !ret) return STATUS_END_OF_FILE;
+    params->ret_size = ret;
+    return STATUS_SUCCESS;
 }

@@ -106,15 +106,25 @@ struct match_unixdev_params
     ULONGLONG unix_dev;
 };
 
+/* The PE file object owns storage for the full Unix pointer, including under WoW64. */
 struct cdrom_open_params
 {
     const char *unix_device;
-    struct cdrom *cdrom;
+    UINT64 *handle;
+};
+
+struct cdrom_read_params
+{
+    UINT64 *handle;
+    void *output;
+    UINT64 offset;
+    unsigned int size;
+    unsigned int ret_size;
 };
 
 struct cdrom_ioctl_params
 {
-    struct cdrom *cdrom;
+    UINT64 *handle;
     unsigned int code;
     const void *input;
     void *output;
@@ -182,6 +192,7 @@ enum mountmgr_funcs
     unix_check_device_access,
     unix_cdrom_open,
     unix_cdrom_close,
+    unix_cdrom_read,
     unix_cdrom_ioctl,
     unix_dismount,
     unix_detect_serial_ports,
@@ -209,6 +220,7 @@ extern void run_diskarbitration_loop(void);
 
 extern NTSTATUS cdrom_open( void *args );
 extern NTSTATUS cdrom_close( void *args );
+extern NTSTATUS cdrom_read( void *args );
 extern NTSTATUS cdrom_ioctl( void *args );
 extern NTSTATUS dhcp_request( void *args );
 extern NTSTATUS query_symbol_file( void *args );
