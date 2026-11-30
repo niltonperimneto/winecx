@@ -44,6 +44,7 @@ SOURCES = \
 	signal_arm64ec.c \
 	signal_i386.c \
 	signal_x86_64.c \
+	smcfix.c \
 	string.c \
 	sync.c \
 	thread.c \
