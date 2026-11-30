@@ -2288,6 +2288,23 @@ static void apply_binary_patches( WINE_MODREF* wm );
 static void apply_fuzzy_binary_patches( WINE_MODREF* wm );
 #endif
 
+#ifdef __i386__
+/*************************************************************************
+ *		smcfix_enabled
+ *
+ * Whether WINE_SMC_HOOK_FIX=1 asks for FunctionHook site conversion.
+ */
+static BOOL smcfix_enabled(void)
+{
+    static int enabled = -1;
+    WCHAR value[4];
+
+    if (enabled == -1)
+        enabled = get_env( L"WINE_SMC_HOOK_FIX", value, sizeof(value) ) && value[0] == '1';
+    return enabled;
+}
+#endif
+
 /*************************************************************************
  *		build_module
  *
@@ -2324,6 +2341,15 @@ static NTSTATUS build_module( LPCWSTR load_path, const UNICODE_STRING *nt_name, 
     wm->system = system;
 
     update_load_config( *module );
+
+#ifdef __i386__
+    /* Mods built with the SA Mod Loader headers rewrite the start of a hooked
+     * function around every call to the original. That is cheap on x86 but
+     * forces a binary translator (Rosetta, FEX) to retranslate the function
+     * each time. Convert those sites before any of the module's code runs. */
+    if (!is_builtin && !system && (nt->FileHeader.Characteristics & IMAGE_FILE_DLL) && smcfix_enabled())
+        smcfix_scan_module( *module, nt );
+#endif
 
     /* fixup imports */
 
