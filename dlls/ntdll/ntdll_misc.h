@@ -121,6 +121,11 @@ static inline void ascii_to_unicode( WCHAR *dst, const char *src, size_t len )
 extern TEB_FLS_DATA *fls_alloc_data(void);
 extern void heap_thread_detach(void);
 
+#ifdef __i386__
+/* smcfix.c: convert SA Mod Loader FunctionHook::Original() sites (WINE_SMC_HOOK_FIX=1) */
+extern void smcfix_scan_module( void *module, const IMAGE_NT_HEADERS *nt );
+#endif
+
 /* register context */
 
 #ifdef __i386__
