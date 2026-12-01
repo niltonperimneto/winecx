@@ -53,6 +53,7 @@ struct policy_match
     BOOL game_mode;
     BOOL has_game_mode;
     char *game_mode_bundle_loader;
+    char *dll_overrides;
     char **keys;
     char **values;
     size_t env_count;
@@ -357,11 +358,40 @@ static BOOL environment_key_allowed( const char *key )
         "MTL_DEBUG_LAYER", "D3DM_VALIDATION", "D3DM_SUPPORT_DXR",
         "D3DM_FORCE_D3D11", "D3DM_MTL4", "DXVK_ASYNC", "DXVK_HUD",
         "WINEESYNC", "WINEMSYNC", "WINED3DMETAL", "WINEDXMT",
-        "WHISKY_DISABLE_APP_NAP"
+        "WHISKY_DISABLE_APP_NAP", "WINE_SMC_HOOK_FIX"
     };
     unsigned int i;
     for (i = 0; i < ARRAY_SIZE(allowed); i++) if (!strcmp( key, allowed[i] )) return TRUE;
     return FALSE;
+}
+
+/* A policy's DLL overrides use WINEDLLOVERRIDES syntax ("d3d8=b;d3d9=n,b").
+ * Only names, separators and load-order letters are accepted, so a policy
+ * cannot inject anything else into the variable. */
+static BOOL dll_overrides_valid( const char *value )
+{
+    const char *p;
+    if (!value || !*value || strlen( value ) > 256) return FALSE;
+    for (p = value; *p; p++)
+        if (!isalnum( (unsigned char)*p ) && !strchr( "_.-,=;", *p )) return FALSE;
+    return TRUE;
+}
+
+/* Append, so that each override replaces the inherited entry for that DLL:
+ * when a name appears twice, the later entry wins (add_load_order). */
+static void append_dll_overrides( const char *overrides )
+{
+    const char *inherited = getenv( "WINEDLLOVERRIDES" );
+    char *combined;
+
+    if (!inherited || !*inherited)
+    {
+        setenv( "WINEDLLOVERRIDES", overrides, 1 );
+        return;
+    }
+    if (asprintf( &combined, "%s;%s", inherited, overrides ) == -1) return;
+    setenv( "WINEDLLOVERRIDES", combined, 1 );
+    free( combined );
 }
 
 static BOOL parse_environment( struct json_cursor *cursor, struct policy_match *match )
@@ -443,6 +473,7 @@ static void free_match( struct policy_match *match )
     free( match->policy_id );
     free( match->backend );
     free( match->game_mode_bundle_loader );
+    free( match->dll_overrides );
     memset( match, 0, sizeof(*match) );
 }
 
@@ -497,6 +528,18 @@ static BOOL parse_policy( struct json_cursor *cursor, const char *image_path,
         {
             if (!parse_environment( cursor, match )) { free( key ); return FALSE; }
         }
+        else if (!strcmp( key, "dllOverrides" ))
+        {
+            free( match->dll_overrides );
+            match->dll_overrides = parse_string( cursor );
+            if (!match->dll_overrides) { free( key ); return FALSE; }
+            if (!dll_overrides_valid( match->dll_overrides ))
+            {
+                WARN( "WHISKY_CHILD_POLICY ignoring invalid dllOverrides %s\n", debugstr_a(match->dll_overrides) );
+                free( match->dll_overrides );
+                match->dll_overrides = NULL;
+            }
+        }
         else if (!strcmp( key, "gameModeBundleLoader" ))
         {
             free( match->game_mode_bundle_loader );
@@ -523,7 +566,7 @@ static BOOL parse_policy( struct json_cursor *cursor, const char *image_path,
     {
         /* App ID alone identifies a launch session, including its helpers. */
         match->game_mode = FALSE;
-        if (!match->env_count && !match->backend) return TRUE;
+        if (!match->env_count && !match->backend && !match->dll_overrides) return TRUE;
     }
 
     if (app_id_match)
@@ -696,16 +739,18 @@ void whisky_apply_child_launch_policy( const char *image_path, const WCHAR *envi
     if (find_matching_policy( data, size, normalized_image, environment, &match ))
     {
         for (i = 0; i < match.env_count; i++) setenv( match.keys[i], match.values[i], 1 );
+        if (match.dll_overrides) append_dll_overrides( match.dll_overrides );
         if (match.has_game_mode && match.game_mode)
         {
             setenv( "WHISKY_GAME_MODE_REQUESTED", "1", 1 );
             if (match.game_mode_bundle_loader && match.game_mode_bundle_loader[0] == '/')
                 setenv( "WHISKY_GAME_MODE_BUNDLE_LOADER", match.game_mode_bundle_loader, 1 );
         }
-        WARN( "WHISKY_CHILD_POLICY result=environment-applied policy=%s match=%s image=%s backend=%s game-mode=%s\n",
+        WARN( "WHISKY_CHILD_POLICY result=environment-applied policy=%s match=%s image=%s backend=%s game-mode=%s dll-overrides=%s\n",
               debugstr_a(match.policy_id ? match.policy_id : "unknown"), match.match_kind,
               debugstr_a(normalized_image), match.backend ? match.backend : "unknown",
-              match.has_game_mode ? (match.game_mode ? "true" : "false") : "inherit" );
+              match.has_game_mode ? (match.game_mode ? "true" : "false") : "inherit",
+              debugstr_a(match.dll_overrides ? match.dll_overrides : "") );
     }
 
     free_match( &match );
